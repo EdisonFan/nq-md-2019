@@ -1,0 +1,175 @@
+name: 2019年报结构化转换 (GNN版式)
+
+# 设计原则: 稳定性优先
+#   - Actions 只做 CPU 密集的转换, 不依赖网盘 (网盘并发上传会限流, 实测20并发约25%失败)
+#   - 产出统一打包后 commit 回本仓库沉淀 (out/ 目录), 网盘补传由沙箱侧低并发完成
+#   - 单轮 matrix 上限 200 (GitHub 单次 run 的 matrix job 上限 256, 超过会导致整轮不执行)
+#   - collect 阶段推进 pending.txt 并 push, push 事件自动触发下一轮 -> 自持链路
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: '本次处理数量 (从 pending.txt 头部取, 按 code 顺序, 上限200)'
+        required: true
+        default: '200'
+      upload_drive:
+        description: '是否同时上传网盘 (默认关闭; 开启会降低稳定性)'
+        required: false
+        default: 'false'
+  push:
+    branches: [main]
+    paths:
+      - 'pending.txt'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nq-md-2019
+  cancel-in-progress: false
+
+jobs:
+  # 读取待处理清单
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      codes: ${{ steps.pick.outputs.codes }}
+      n: ${{ steps.pick.outputs.n }}
+      has_work: ${{ steps.pick.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pick
+        name: 生成待处理code列表
+        run: |
+          MAX=200
+          N="${{ inputs.count }}"
+          if [ -z "$N" ]; then
+            # push触发(无inputs): 跑 pending.txt 全部, 上限200防单次过载
+            N=$(grep -cve '^[[:space:]]*$' pending.txt)
+          fi
+          [ "$N" -gt "$MAX" ] && N=$MAX
+          TOTAL=$(grep -cve '^[[:space:]]*$' pending.txt)
+          if [ "$N" -gt "$TOTAL" ]; then N=$TOTAL; fi
+          if [ "$N" -le 0 ]; then
+            echo "codes=[]" >> "$GITHUB_OUTPUT"
+            echo "n=0" >> "$GITHUB_OUTPUT"
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            echo "队列已空, 本轮无需转换"
+            exit 0
+          fi
+          JSON=$(head -n "$N" pending.txt | python3 -c "import sys,json;print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))")
+          echo "codes=$JSON" >> "$GITHUB_OUTPUT"
+          echo "n=$N" >> "$GITHUB_OUTPUT"
+          echo "has_work=true" >> "$GITHUB_OUTPUT"
+          echo "本批待处理 ($N / 队列 $TOTAL): $JSON"
+
+  # 每个code一个job, 并行执行
+  convert:
+    needs: pick
+    if: needs.pick.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        code: ${{ fromJSON(needs.pick.outputs.codes) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: 安装依赖
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 预检网络 (官网)
+        # 预检失败不阻断: 官网偶发抖动不应让本 code 整个被跳过(会导致丢数据)
+        continue-on-error: true
+        run: python3 precheck.py
+
+      - name: 下载+转换+清洗
+        env:
+          QUARK_ACCESS_TOKEN: ${{ secrets.QUARK_ACCESS_TOKEN }}
+          QUARK_DEVICE_ID: ${{ secrets.QUARK_DEVICE_ID }}
+          MD_FID: ${{ secrets.MD_FID }}
+          PDF_FID: ${{ secrets.PDF_FID }}
+          UPLOAD_DRIVE: ${{ inputs.upload_drive }}
+        run: python3 convert_one.py "${{ matrix.code }}" --workdir work
+
+      - name: 归档本job产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.code }}
+          path: |
+            work/*.md
+            work/result_*.json
+          retention-days: 30
+          if-no-files-found: ignore
+        # 必须 always(): 失败job也会写出 result_*.json, 否则失败码不会进清单, 队列推进后会丢失
+        if: always()
+
+  # 合并各job产物 -> 打包 -> 推进队列 -> commit 回仓库沉淀
+  collect:
+    needs: [pick, convert]
+    if: always() && needs.pick.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 需要完整历史, push 冲突时才能 rebase
+          # 必须 false: 默认会把 GITHUB_TOKEN 写进 git config 的 extraheader,
+          # 它的优先级高于 remote URL 里的 PAT, 导致 push 仍被判定为 GITHUB_TOKEN 推送 -> 不触发下一轮
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+          pattern: part-*
+
+      - name: 合并打包
+        run: python3 pack_out.py parts out "${{ github.run_number }}"
+
+      - name: 汇总结果
+        run: python3 summarize.py "out/manifest_${{ github.run_number }}.jsonl"
+
+      - name: 推进待处理队列
+        run: |
+          echo '${{ needs.pick.outputs.codes }}' > batch_codes.json
+          python3 advance_queue.py "${{ needs.pick.outputs.n }}" \
+            "out/manifest_${{ github.run_number }}.jsonl" batch_codes.json
+
+      - name: 提交回仓库沉淀
+        env:
+          # 用 PAT 而不是默认 GITHUB_TOKEN 推送: GITHUB_TOKEN 触发的 push 不会再触发新一轮 workflow,
+          # 链路会断在这里。PAT 推送则会正常触发下一轮, 形成自持链路。
+          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --unset-all http.https://github.com/.extraheader || true
+          if [ -n "$PUSH_TOKEN" ]; then
+            git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${{ github.repository }}.git"
+          fi
+          git add out/ pending.txt
+          if git diff --cached --quiet; then
+            echo "无新增产物, 跳过提交"
+          else
+            git commit -m "chore: 沉淀 run ${{ github.run_number }} 的 MD 产物"
+            for i in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                echo "已提交到仓库 (out/ + pending.txt)"; break
+              fi
+              echo "push 失败, rebase 后重试 $i"
+              git pull --rebase origin main || true
+              sleep 5
+            done
+          fi

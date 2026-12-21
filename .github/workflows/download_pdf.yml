@@ -102,8 +102,10 @@ jobs:
       - name: 汇总并推进队列
         run: |
           mkdir -p out_pdf
+          # artifact 保留了 download job 的相对路径: parts/out_pdf/*.zip
+          cp parts/out_pdf/*.zip out_pdf/ 2>/dev/null || true
           cp parts/*.zip out_pdf/ 2>/dev/null || true
-          cp parts/result_*.json . 2>/dev/null || true
+          find parts -name 'result_*.json' -exec cp {} . \; 2>/dev/null || true
           python3 advance_pdf.py "pdf_manifest_${{ github.run_number }}.jsonl"
       - name: 提交回仓库
         env:

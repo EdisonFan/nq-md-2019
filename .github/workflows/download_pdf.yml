@@ -71,7 +71,7 @@ jobs:
         id: dl
         run: |
           BNO=${{ matrix.batch.batch_no }}
-          echo "${{ join(matrix.batch.codes, '\n') }}" > codes.txt
+          printf "%s\n" "${{ join(matrix.batch.codes, ' ') }}" > codes.txt
           python3 download_pdf_batch.py "$BNO" "out_pdf/pdf_$(printf '%04d' $BNO).zip" codes.txt
       - name: 归档产物
         uses: actions/upload-artifact@v4

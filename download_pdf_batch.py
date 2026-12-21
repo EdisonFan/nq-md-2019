@@ -23,7 +23,9 @@ def main():
     ap.add_argument('codes_file')
     args = ap.parse_args()
 
-    codes = [l.strip() for l in open(args.codes_file, encoding='utf-8') if l.strip()]
+    # codes.txt 可能是每行一个, 也可能是空格分隔( Actions join )
+    raw = open(args.codes_file, encoding='utf-8').read()
+    codes = raw.split()
     workdir = f'work_pdf_{args.batch_no}'
     os.makedirs(workdir, exist_ok=True)
     os.makedirs(os.path.dirname(args.out_zip) or '.', exist_ok=True)

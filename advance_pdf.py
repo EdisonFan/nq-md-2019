@@ -17,6 +17,10 @@ for fp in glob.glob('result_*.json'):
     except Exception:
         pass
 
+if not rows:
+    print('无 result 数据, 跳过')
+    sys.exit(0)
+
 with open(manifest_out, 'w', encoding='utf-8') as f:
     for r in rows:
         f.write(json.dumps(r, ensure_ascii=False) + '\n')

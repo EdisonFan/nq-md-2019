@@ -41,7 +41,8 @@ jobs:
           OUT=$(python3 pick_pdf.py "$N" "$B" "$OFFSET")
           echo "$OUT" > batches.json
           NB=$(python3 -c "import json;print(len(json.load(open('batches.json'))['batches']))")
-          echo "batches=$OUT" >> "$GITHUB_OUTPUT"
+          BATCHES=$(python3 -c "import json;print(json.dumps(json.load(open('batches.json'))['batches']))")
+          echo "batches=$BATCHES" >> "$GITHUB_OUTPUT"
           echo "nbatch=$NB" >> "$GITHUB_OUTPUT"
           if [ "$NB" -gt 0 ]; then echo "has_work=true" >> "$GITHUB_OUTPUT"; else echo "has_work=false" >> "$GITHUB_OUTPUT"; fi
           echo "本轮 $NB 批, 每批 $B 个"
